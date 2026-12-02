@@ -22,16 +22,23 @@ inputs:
     description: Set UNITY_NON_INTERACTIVE=1 for later steps, so no command waits on a prompt.
     required: false
     default: 'true'
+  license-server:
+    description: >-
+      Floating license server URL, such as http://licensing.example.com:8080. When set, the action runs
+      `unity license server set` so the Editor leases a floating seat when it starts. Needs Unity CLI 1.2.0 or
+      newer and a server the runner can reach.
+    required: false
+    default: ''
 
 outputs:
   version:
     description: The installed Unity CLI version.
     value: ${{ steps.resolve.outputs.version }}
   path:
-    description: Full path to the installed `unity` binary.
+    description: Full path to the `unity` binary, installed or preinstalled.
     value: ${{ steps.install.outputs.path }}
   cache-hit:
-    description: Whether the binary came from the cache.
+    description: Whether the binary came from the cache. False when a preinstalled CLI was reused.
     value: ${{ steps.restore.outputs.cache-hit == 'true' }}
 
 runs:
@@ -50,12 +57,13 @@ runs:
     # Keyed on the checksum, so a re-published binary never matches a stale entry.
     - name: Restore the Unity CLI from cache
       id: restore
-      if: inputs.cache == 'true'
+      if: inputs.cache == 'true' && steps.resolve.outputs.preinstalled == ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.resolve.outputs.dir }}
         key: unity-cli-${{ steps.resolve.outputs.platform }}-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.sha256 }}
 
+    # With a preinstalled CLI at the resolved version this only reports it.
     - name: Install the Unity CLI
       id: install
       shell: bash
@@ -64,14 +72,26 @@ runs:
         RESOLVED_FILENAME: ${{ steps.resolve.outputs.filename }}
         RESOLVED_SHA256: ${{ steps.resolve.outputs.sha256 }}
         RESOLVED_DIR: ${{ steps.resolve.outputs.dir }}
+        RESOLVED_PREINSTALLED: ${{ steps.resolve.outputs.preinstalled }}
         INPUT_NON_INTERACTIVE: ${{ inputs.non-interactive }}
       run: '"$GITHUB_ACTION_PATH/setup.sh" install'
 
     # Saved straight away rather than at job end, so a later failing step still
     # leaves the next run a warm cache.
     - name: Save the Unity CLI to cache
-      if: inputs.cache == 'true' && steps.restore.outputs.cache-hit != 'true'
+      if: inputs.cache == 'true' && steps.resolve.outputs.preinstalled == '' && steps.restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.resolve.outputs.dir }}
         key: unity-cli-${{ steps.resolve.outputs.platform }}-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.sha256 }}
+
+    # After the cache save, so a server that refuses the health check still
+    # leaves the next run a warm cache.
+    - name: Set the floating license server
+      if: inputs.license-server != ''
+      shell: bash
+      env:
+        RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+        INSTALLED_PATH: ${{ steps.install.outputs.path }}
+        INPUT_LICENSE_SERVER: ${{ inputs.license-server }}
+      run: '"$GITHUB_ACTION_PATH/setup.sh" license-server'
