@@ -57,13 +57,20 @@ jobs:
           test -f "$BIN"
           test "$UNITY_NON_INTERACTIVE" = 1
 
-      # Same job, second call: the binary is already there and must be reused.
+      # Same job, second call: the binary is already there and must be reused,
+      # at the same native path.
       - id: again
         uses: ./
         with:
           version: ${{ steps.setup.outputs.version }}
       - shell: bash
-        run: unity --version
+        env:
+          FIRST: ${{ steps.setup.outputs.path }}
+          BIN: ${{ steps.again.outputs.path }}
+        run: |
+          set -euo pipefail
+          test "$BIN" = "$FIRST"
+          unity --version
 
   # The oldest supported glibc, in a container image without jq or python3.
   container:
@@ -77,6 +84,58 @@ jobs:
         with:
           cache: 'false'
       - run: unity --version
+
+  # A `unity` already on PATH, as in the unity/editor-base image: reused when
+  # its checksum matches the release, installed beside when it does not.
+  preinstalled:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: fetch
+        uses: ./
+        with:
+          version: 1.0.1
+          cache: 'false'
+      - name: Move the release binary to /usr/local/bin, as in the image
+        env:
+          BIN: ${{ steps.fetch.outputs.path }}
+        run: |
+          set -euo pipefail
+          sudo install -m 755 "$BIN" /usr/local/bin/unity
+          rm -rf "$RUNNER_TOOL_CACHE/unity-cli"
+      - id: match
+        uses: ./
+        with:
+          version: 1.0.1
+      - name: The verified CLI was reused, not downloaded
+        env:
+          BIN: ${{ steps.match.outputs.path }}
+          HIT: ${{ steps.match.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$BIN" = /usr/local/bin/unity
+          test "$HIT" = false
+          test ! -e "$RUNNER_TOOL_CACHE/unity-cli"
+      - name: Replace it with a stand-in that only claims 1.0.1
+        run: |
+          set -euo pipefail
+          printf '#!/bin/sh\necho 1.0.1\n' | sudo tee /usr/local/bin/unity >/dev/null
+          sudo chmod +x /usr/local/bin/unity
+      - id: impostor
+        uses: ./
+        with:
+          version: 1.0.1
+          cache: 'false'
+      - name: A binary with the wrong checksum was not trusted
+        env:
+          BIN: ${{ steps.impostor.outputs.path }}
+        run: |
+          set -euo pipefail
+          test "$BIN" != /usr/local/bin/unity
+          test "$(unity --version)" = 1.0.1
+          test "$(command -v unity)" = "$BIN"
 
   # musl is unsupported: the action must refuse it, not install a binary
   # whose loader then fails.
@@ -121,3 +180,80 @@ jobs:
         env:
           OUTCOME: ${{ steps.bad.outcome }}
         run: test "$OUTCOME" = failure
+      # A failed step alone proves little: the CLI also refuses a bad URL, and
+      # 1.0.1 has no `license server set`. Check the action's own refusals.
+      - name: The action checks license-server before it runs the CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          refused() {
+            local want="$1" out
+            shift
+            if out="$(env "$@" ./setup.sh license-server 2>&1)"; then exit 1; fi
+            grep -q "$want" <<<"$out"
+          }
+          refused 'Invalid license-server' INPUT_LICENSE_SERVER='http://licensing.example.com;id' \
+            RESOLVED_VERSION=1.2.0 INSTALLED_PATH=/bin/false
+          refused 'needs Unity CLI 1.2.0' INPUT_LICENSE_SERVER=http://127.0.0.1:8123 \
+            RESOLVED_VERSION=1.1.0 INSTALLED_PATH=/bin/false
+          # A bracketed IPv6 host is allowed through to the CLI.
+          INPUT_LICENSE_SERVER='http://[::1]:8123' RESOLVED_VERSION=1.2.0 INSTALLED_PATH=/bin/true \
+            ./setup.sh license-server
+
+  # A stand-in license server answering /v1/status, so the CLI's health check
+  # passes and the action writes the machine-wide setting through sudo.
+  license-server:
+    name: license-server · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start a stand-in license server
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/server/v1"
+          echo '{"serverStatus":"Healthy","version":"1.0.0"}' >"$RUNNER_TEMP/server/v1/status"
+          python3 -m http.server 8123 --bind 127.0.0.1 --directory "$RUNNER_TEMP/server" >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8123/v1/status
+      - id: cli
+        uses: ./
+      # Until the latest release has `license server set`, the action must
+      # refuse with a clear message rather than write anything.
+      - id: gate
+        env:
+          VERSION: ${{ steps.cli.outputs.version }}
+        run: |
+          set -euo pipefail
+          if printf '%s\n' 1.2.0 "$VERSION" | sort -V -C; then
+            echo "supported=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "supported=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::Unity CLI $VERSION predates license server set; checking the refusal instead."
+          fi
+      - id: set
+        continue-on-error: true
+        uses: ./
+        with:
+          license-server: http://127.0.0.1:8123
+      - name: The action refused an older CLI
+        if: steps.gate.outputs.supported != 'true'
+        env:
+          OUTCOME: ${{ steps.set.outcome }}
+        run: test "$OUTCOME" = failure
+      - name: The machine-wide settings point at the server
+        if: steps.gate.outputs.supported == 'true'
+        env:
+          OUTCOME: ${{ steps.set.outcome }}
+        run: |
+          set -euo pipefail
+          test "$OUTCOME" = success
+          case "$RUNNER_OS" in
+            Linux) config=/usr/share/unity3d/config/services-config.json ;;
+            macOS) config="/Library/Application Support/Unity/config/services-config.json" ;;
+          esac
+          grep -q '"licensingServiceBaseUrl": *"http://127.0.0.1:8123"' "$config"

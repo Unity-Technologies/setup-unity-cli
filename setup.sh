@@ -2,9 +2,13 @@
 # Resolves and installs the Unity CLI for the setup-unity-cli action.
 #
 #   setup.sh resolve   reads the release manifest, writes version/platform/
-#                      filename/sha256/dir to $GITHUB_OUTPUT
+#                      filename/sha256/dir to $GITHUB_OUTPUT, and preinstalled
+#                      when a `unity` outside the tool cache has that checksum
 #   setup.sh install   downloads (unless the cache already restored it),
-#                      verifies the SHA-256, and puts the binary on PATH
+#                      verifies the SHA-256, and puts the binary on PATH; with
+#                      a preinstalled match it only reports that binary
+#   setup.sh license-server
+#                      points the machine at a floating license server
 #
 # Inputs arrive as environment variables, never interpolated into this script,
 # so a crafted input cannot inject shell.
@@ -107,6 +111,32 @@ json_get() {
   }'
 }
 
+# Prints $1 as a POSIX path; on Windows runners, cygpath converts it.
+posix_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi
+}
+
+# Sets PREINSTALLED to a `unity` already on PATH, outside the action's own
+# tool-cache dir, whose SHA-256 is the release binary's ($1). Empty otherwise.
+# The hash, not `--version`, decides, so an unverified binary is never run.
+find_preinstalled() {
+  local want="$1" found cache
+  PREINSTALLED=""
+  found="$(command -v unity 2>/dev/null)" || return 0
+  # Git Bash gives a POSIX path, RUNNER_TOOL_CACHE a Windows one.
+  found="$(posix_path "$found")"
+  cache="$(posix_path "${RUNNER_TOOL_CACHE:?}")"
+  # A relative PATH entry would make the path output relative, and a line
+  # break would split the output record.
+  case "$found" in /*) ;; *) return 0 ;; esac
+  case "$found" in *[$'\n\r']*) return 0 ;; esac
+  case "$found" in "$cache/unity-cli/"*) return 0 ;; esac
+  [ -f "$found" ] && [ -r "$found" ] || return 0
+  if [ "$(sha256_of "$found")" = "$want" ]; then
+    PREINSTALLED="$found"
+  fi
+}
+
 resolve() {
   local version="${INPUT_VERSION:-latest}"
   local channel
@@ -157,6 +187,8 @@ resolve() {
   [[ $sha256 =~ ^[0-9a-f]{64}$ ]] \
     || fail "Unexpected checksum in the manifest for $platform."
 
+  pick_sha_tool
+  find_preinstalled "$sha256"
   local dir="${RUNNER_TOOL_CACHE:?}/unity-cli/${got}/${platform}"
   {
     echo "version=$got"
@@ -164,6 +196,7 @@ resolve() {
     echo "filename=$filename"
     echo "sha256=$sha256"
     echo "dir=$dir"
+    echo "preinstalled=$PREINSTALLED"
   } >>"$GITHUB_OUTPUT"
   echo "Resolved Unity CLI $got for $platform."
 }
@@ -187,7 +220,29 @@ sha256_of() {
   $SHA_TOOL <"$1" | awk '{ print $1 }'
 }
 
+# The verified CLI is already on PATH: no download, no PATH change. Hashed
+# again here, since another step may have replaced it since resolve.
+use_preinstalled() {
+  local version="$1" bin="$2" sha256="$3"
+  pick_sha_tool
+  [ "$(sha256_of "$bin")" = "$sha256" ] \
+    || fail "The preinstalled Unity CLI at $bin changed after it was verified."
+  # The path output is native, as install reports it.
+  if command -v cygpath >/dev/null 2>&1; then
+    bin="$(cygpath -w "$bin")"
+  fi
+  echo "Using the preinstalled Unity CLI $version at $bin."
+  if [ "${INPUT_NON_INTERACTIVE:-true}" = "true" ]; then
+    echo "UNITY_NON_INTERACTIVE=1" >>"$GITHUB_ENV"
+  fi
+  echo "path=$bin" >>"$GITHUB_OUTPUT"
+}
+
 install() {
+  if [ -n "${RESOLVED_PREINSTALLED:-}" ]; then
+    use_preinstalled "${RESOLVED_VERSION:?}" "$RESOLVED_PREINSTALLED" "${RESOLVED_SHA256:?}"
+    return 0
+  fi
   local version="${RESOLVED_VERSION:?}" filename="${RESOLVED_FILENAME:?}"
   local sha256="${RESOLVED_SHA256:?}" dir="${RESOLVED_DIR:?}"
   local exe="unity"
@@ -203,7 +258,7 @@ install() {
   if [ -L "$bin" ] || [ -d "$bin" ]; then rm -rf "$bin"; fi
   if [ -f "$bin" ] && [ "$(sha256_of "$bin")" = "$sha256" ]; then
     echo "Using cached Unity CLI $version."
-    chmod +x "$bin"
+    chmod 755 "$bin"
   else
     # A per-run name beside $dir, not in it: concurrent jobs on a shared
     # self-hosted runner never share it, and the prune above never sees it.
@@ -220,7 +275,7 @@ install() {
       rm -f "$tmp"
       fail "SHA-256 mismatch for $filename: expected $sha256, got $actual."
     fi
-    chmod +x "$tmp"
+    chmod 755 "$tmp"
     mv -f "$tmp" "$bin"
   fi
 
@@ -242,8 +297,54 @@ install() {
   UNITY_NON_INTERACTIVE=1 "$dir/$exe" --version
 }
 
+# Exits 0 when version $1 is at least $2, comparing major.minor.patch only.
+version_at_least() {
+  awk -v have="${1%%-*}" -v need="$2" 'BEGIN {
+    split(have, h, "."); split(need, n, ".")
+    for (i = 1; i <= 3; i++) {
+      if (h[i] + 0 > n[i] + 0) exit 0
+      if (h[i] + 0 < n[i] + 0) exit 1
+    }
+    exit 0
+  }'
+}
+
+LICENSE_SERVER_MIN="1.2.0"
+LICENSE_SERVER_RE='^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+# sudo resets the environment, so the CLI's health check keeps these by name.
+# Names only: a value on sudo's command line would put a proxy password in
+# its log and the process list.
+LICENSE_SERVER_NET_ENV=(NODE_EXTRA_CA_CERTS UNITY_PROXY unity_proxy UNITY_PROXYSERVER
+  unity_proxyserver UNITY_NOPROXY unity_noproxy HTTPS_PROXY https_proxy HTTP_PROXY
+  http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy)
+
+# The setting is machine-wide, so the CLI needs an administrator. Windows
+# runners already run elevated; elsewhere it goes through sudo.
+license_server() {
+  local url="${INPUT_LICENSE_SERVER:?}" version="${RESOLVED_VERSION:?}"
+  local bin="${INSTALLED_PATH:?}"
+  # The URL is a command argument: allowlist it. Messages leave it out,
+  # since the CLI itself masks server addresses in its output.
+  [[ $url =~ $LICENSE_SERVER_RE ]] \
+    || fail "Invalid license-server. Use an http or https URL such as http://licensing.example.com:8080."
+  version_at_least "$version" "$LICENSE_SERVER_MIN" \
+    || fail "license-server needs Unity CLI ${LICENSE_SERVER_MIN} or newer; this job installed ${version}."
+
+  # CONFIG_PATH would redirect the write away from the machine-wide file.
+  local -a run=(env -u CONFIG_PATH UNITY_NON_INTERACTIVE=1 "$bin" license server set "$url")
+  if [ "${RUNNER_OS:-}" != "Windows" ] && [ "$(id -u)" != "0" ]; then
+    command -v sudo >/dev/null 2>&1 \
+      || fail "license-server needs root or passwordless sudo to write the machine-wide license settings."
+    local keep
+    keep="$(IFS=,; printf '%s' "${LICENSE_SERVER_NET_ENV[*]}")"
+    run=(sudo -n "--preserve-env=$keep" "${run[@]}")
+  fi
+  "${run[@]}" || fail "Could not set the floating license server. Check that this runner can reach it, and that its sudo rule allows keeping environment variables (SETENV)."
+}
+
 case "${1:-}" in
   resolve) resolve ;;
   install) install ;;
-  *) fail "usage: setup.sh resolve|install" ;;
+  license-server) license_server ;;
+  *) fail "usage: setup.sh resolve|install|license-server" ;;
 esac
