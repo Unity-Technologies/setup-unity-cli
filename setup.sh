@@ -61,7 +61,7 @@ check_glibc() {
     # `ldd | grep` pipeline even when grep matches (same trap as install.sh).
     local ldd_out=""
     ldd_out="$(ldd --version 2>&1)" || true
-    if printf '%s' "$ldd_out" | grep -qi musl; then
+    if grep -qi musl <<<"$ldd_out"; then
       fail "This runner uses musl libc (Alpine?). The Unity CLI requires glibc ${GLIBC_MIN} or newer."
     fi
     echo "::warning title=setup-unity-cli::Could not read the glibc version; continuing."
